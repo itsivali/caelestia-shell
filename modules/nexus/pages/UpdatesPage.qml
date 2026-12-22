@@ -10,6 +10,10 @@ import qs.components
 import qs.services
 import qs.modules.nexus.common
 
+// NixOS updates through the ivali control plane. The page only reads
+// `ivali updates --json` and asks for a deploy with `ivali updates apply`,
+// which starts the GitOps reconciler; building and activation happen in the
+// reconciler and the root gitops-activate service, never in the shell.
 PageBase {
     id: root
 
@@ -17,31 +21,39 @@ PageBase {
 
     readonly property string terminalCmd: (GlobalConfig.general.apps.terminal ?? []).join(" ")
 
-    // package name -> { from, to }
-    property list<var> updates: []
+    // Last `ivali updates --json` result (schema 1), or null
+    property var status: null
     property bool checking
-    property bool failed
+    property bool requesting
+    property string error
     property string lastChecked
 
-    function check(): void {
-        root.checking = true;
-        root.failed = false;
-        checkProc.running = false;
-        checkProc.running = true;
+    readonly property bool deploying: status?.reconciler === "active" || status?.reconciler === "activating"
+    readonly property bool canDeploy: !!status && status.updateAvailable && !deploying && !requesting
+
+    function shortSha(sha: string): string {
+        return sha ? sha.slice(0, 8) : "";
     }
 
-    function upgrade(): void {
-        // Runs the upgrade in the configured terminal rather than in-place, so
-        // nothing privileged happens inside the shell itself.
-        Quickshell.execDetached([
-            ...GlobalConfig.general.apps.terminal,
-            `${Quickshell.shellDir}/assets/wrap_term_launch.sh`,
-            "paru",
-            "-Syu"
-        ]);
+    function refresh(withRemote: bool): void {
+        root.checking = withRemote;
+        statusProc.withRemote = withRemote;
+        statusProc.running = false;
+        statusProc.running = true;
     }
 
-    Component.onCompleted: check()
+    function deploy(): void {
+        root.requesting = true;
+        root.error = "";
+        applyProc.running = false;
+        applyProc.running = true;
+    }
+
+    function showLog(): void {
+        Quickshell.execDetached([...GlobalConfig.general.apps.terminal, `${Quickshell.shellDir}/assets/wrap_term_launch.sh`, "journalctl", "-fu", "gitops-reconciler"]);
+    }
+
+    Component.onCompleted: refresh(true)
 
     ColumnLayout {
         anchors.horizontalCenter: parent.horizontalCenter
@@ -51,61 +63,107 @@ PageBase {
 
         // PageBase only accepts a single Item child, so helpers live in the layout
         Process {
-            id: checkProc
+            id: statusProc
 
-            command: ["checkupdates"]
+            property bool withRemote
+
+            command: withRemote ? ["ivali", "updates", "--check", "--json"] : ["ivali", "updates", "--json"]
 
             stdout: StdioCollector {
                 onStreamFinished: {
-                    const list = [];
-                    for (const line of text.split("\n")) {
-                        const m = line.match(/^(\S+)\s+(\S+)\s+->\s+(\S+)$/);
-                        if (m)
-                            list.push({ name: m[1], from: m[2], to: m[3] });
+                    try {
+                        const s = JSON.parse(text);
+                        if (s.schema !== 1)
+                            throw new Error(`unsupported schema ${s.schema}`);
+                        root.status = s;
+                        root.error = "";
+                    } catch (e) {
+                        root.error = Tr.tr("Unexpected reply from ivali: %1").arg(e.message);
                     }
-                    root.updates = list;
                 }
             }
 
             onExited: exitCode => {
-                root.checking = false;
-                // checkupdates exits 2 when there is nothing to update
-                root.failed = root.updates.length === 0 && exitCode !== 0 && exitCode !== 2;
-                root.lastChecked = Qt.formatTime(new Date(), Units.twelveHourClock ? "hh:mm a" : "hh:mm");
+                if (statusProc.withRemote) {
+                    root.checking = false;
+                    root.lastChecked = Qt.formatTime(new Date(), Units.twelveHourClock ? "hh:mm a" : "hh:mm");
+                }
+                if (exitCode !== 0)
+                    root.error = Tr.tr("ivali updates failed (exit %1)").arg(exitCode);
             }
+        }
+
+        Process {
+            id: applyProc
+
+            command: ["ivali", "updates", "apply", "--json"]
+
+            stderr: StdioCollector {
+                id: applyErr
+            }
+
+            onExited: exitCode => {
+                root.requesting = false;
+                if (exitCode !== 0)
+                    root.error = Tr.tr("Deploy request refused: %1").arg(applyErr.text.trim() || exitCode);
+                root.refresh(false);
+            }
+        }
+
+        // While a deploy runs, follow the reconciler without hitting the remote
+        Timer {
+            interval: 5000
+            repeat: true
+            running: root.deploying && root.visible
+            onTriggered: root.refresh(false)
         }
 
         SectionHeader {
             first: true
-            text: root.updates.length > 0 ? Tr.trN("%n update available", "%n updates available", root.updates.length) : root.checking ? Tr.tr("Checking for updates…") : Tr.tr("Available updates")
+            text: Tr.tr("System")
         }
 
-        ItemList {
-            id: updateList
+        InfoRow {
+            first: true
+            icon: "deployed_code"
+            label: Tr.tr("Running generation")
+            value: root.status ? `${root.status.running.generation || "?"}` : "…"
+        }
 
-            showList: root.updates.length > 0
-            placeholderIcon: root.failed ? "cloud_off" : root.checking ? "sync" : "check_circle"
-            placeholderText: root.failed ? Tr.tr("Couldn't run checkupdates") : root.checking ? Tr.tr("Checking…") : Tr.tr("All packages are up to date")
+        InfoRow {
+            icon: root.status?.rebootPending ? "restart_alt" : "check_circle"
+            label: Tr.tr("Boot generation")
+            value: root.status ? `${root.status.boot.generation || "?"}` : "…"
+            subtext: root.status?.rebootPending ? Tr.tr("Reboot to switch to it; the running generation stays in the boot menu") : ""
+        }
 
-            model: ScriptModel {
-                values: root.updates
-            }
+        InfoRow {
+            last: true
+            icon: root.status?.deploy.state === "failed" ? "error" : "history"
+            iconColour: root.status?.deploy.state === "failed" ? Colours.palette.m3error : Colours.palette.m3onSurfaceVariant
+            label: Tr.tr("Last deploy")
+            value: root.status ? `${root.status.deploy.state} ${root.shortSha(root.status.deploy.commit)}`.trim() : "…"
+            subtext: root.status?.deploy.error || root.status?.deploy.timestamp || ""
+        }
 
-            delegate: InfoRow {
-                required property int index
-                required property var modelData
+        SectionHeader {
+            text: Tr.tr("Configuration")
+        }
 
-                // ListView does not size delegates itself; anchor them like the
-                // rest of the shell's list delegates
-                anchors.left: updateList.list.contentItem.left
-                anchors.right: updateList.list.contentItem.right
-                anchors.fill: undefined
+        InfoRow {
+            first: true
+            icon: root.error ? "cloud_off" : root.status?.updateAvailable ? "update" : "check_circle"
+            iconColour: root.error ? Colours.palette.m3error : Colours.palette.m3onSurfaceVariant
+            label: root.error ? Tr.tr("Couldn't check for updates") : root.checking ? Tr.tr("Checking…") : !root.status?.remoteCommit ? Tr.tr("GitOps branch not checked") : root.status.updateAvailable ? Tr.tr("Update available") : Tr.tr("Up to date")
+            value: root.shortSha(root.status?.remoteCommit ?? "")
+            subtext: root.error
+        }
 
-                first: index === 0
-                last: index === root.updates.length - 1
-                label: modelData.name
-                value: `${modelData.from} → ${modelData.to}`
-            }
+        InfoRow {
+            last: true
+            icon: root.deploying ? "sync" : "schedule"
+            label: Tr.tr("GitOps reconciler")
+            value: root.status?.reconciler ?? "…"
         }
 
         SectionHeader {
@@ -116,18 +174,27 @@ PageBase {
             first: true
             icon: "refresh"
             text: Tr.tr("Check for updates")
-            subtext: Tr.tr("Runs checkupdates against the package repos")
+            subtext: Tr.tr("Compares the deployed commit with the GitOps branch")
             trailingIcon: root.checking ? "sync" : ""
             disabled: root.checking
-            onClicked: root.check()
+            onClicked: root.refresh(true)
         }
 
         RowButton {
-            icon: "update"
-            text: Tr.tr("Update system")
-            subtext: root.terminalCmd ? Tr.tr("Runs paru -Syu in %1").arg(root.terminalCmd) : Tr.tr("Runs paru -Syu in a terminal")
+            icon: "system_update_alt"
+            text: root.deploying ? Tr.tr("Deploying…") : Tr.tr("Deploy update")
+            subtext: Tr.tr("Builds and activates the GitOps branch (desktop changes wait for a reboot)")
+            trailingIcon: root.requesting || root.deploying ? "sync" : ""
+            disabled: !root.canDeploy
+            onClicked: root.deploy()
+        }
+
+        RowButton {
+            icon: "terminal"
+            text: Tr.tr("Show deploy log")
+            subtext: root.terminalCmd ? Tr.tr("journalctl -fu gitops-reconciler in %1").arg(root.terminalCmd) : Tr.tr("journalctl -fu gitops-reconciler")
             trailingIcon: "open_in_new"
-            onClicked: root.upgrade()
+            onClicked: root.showLog()
         }
 
         RowButton {
