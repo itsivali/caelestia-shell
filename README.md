@@ -47,7 +47,7 @@ and adds quality-of-life fixes:
 | **Weather** | Always °C (`services.weatherUnits: "Celsius"`), plus a search/select your-location form with IP-based fallback |
 | **Scrolling** | Natural, full-resolution touchpad scrolling — deltas are accumulated per step instead of being quantised, scroll factor `0.7` |
 | **Lock screen** | Notifications can be cleared while locked: a `clear_all` button in the dock header and a `✕` per notification group, cleared in a short stagger so animations don't all fire at once |
-| **Settings → Updates** | Real page: lists pending upgrades from `checkupdates`, can re-check, and launches `paru -Syu` in your configured terminal |
+| **Settings → Updates** | NixOS page backed by the `ivali` control plane: running/boot generation, reboot pending, last GitOps deploy, GitOps branch head; **Deploy update** asks the GitOps reconciler to deploy |
 | **Settings → Plugins** | Real page backed by a **runtime plugin loader**: discovers QML plugins, toggles them on/off, shows status and description, feeds the count into Settings → About |
 | **Settings → Display** | Real page: shows output info, lets you pick resolution/refresh/scale, applies **live** with a 15-second revert countdown, and persists the choice on Keep |
 | **About** | Plugin count wired to the loader instead of the hard-coded `0` |
@@ -66,10 +66,10 @@ Everything above lives in this repository and is visible in the [commit history]
   `quickshell-git ddcutil brightnessctl libcava networkmanager lm_sensors aubio libpipewire
   libqalculate power-profiles-daemon ttf-material-symbols-variable ttf-rubik-vf
   ttf-cascadia-code-nerd qt6-base qt6-declarative qt6-imageformats qt6-m3shapes-git swappy`
-- **`paru`** for the Updates page (any `checkupdates`-capable AUR helper works for listing;
-  the upgrade command is `paru -Syu`)
-- A **terminal emulator** configured as `general.apps.terminal` — the Updates page runs the
-  upgrade inside it instead of doing anything privileged in the shell itself
+- **`ivali`** on `PATH` for the Updates page (NixOS: the `ivali` CLI from
+  [nixos-infrastructure](https://gitlab.com/willisivali/nixos-infrastructure))
+- A **terminal emulator** configured as `general.apps.terminal` — the Updates page opens the
+  deploy log in it
 
 ---
 
@@ -156,12 +156,15 @@ animations don't all fire in the same frame.
 
 ### Settings → Updates
 
-- Lists pending upgrades from `checkupdates`, name on the left, version range on the right. Read-only by
-  design.
-- **Check for updates** re-runs the check; **Update system** launches
-  `paru -Syu` *inside your configured terminal* (`general.apps.terminal`) — nothing privileged ever runs
-  in the shell process.
-- Shows the last-checked time and the command it will run.
+- Reads `ivali updates --json` (schema 1): running and boot-default generation (with a
+  *reboot pending* hint when they differ), the last GitOps deploy (state, commit, time, error),
+  and the GitOps reconciler's state.
+- **Check for updates** runs `ivali updates --check --json`, which also asks the GitOps remote for
+  its branch head (`git ls-remote`, nothing is fetched) and reports *Update available* or *Up to date*.
+- **Deploy update** runs `ivali updates apply`: it only starts the GitOps reconciler. The
+  reconciler builds unprivileged and the root `gitops-activate` service activates — nothing
+  privileged ever runs in the shell process. The page refreshes every 5 s while a deploy runs.
+- **Show deploy log** opens `journalctl -fu gitops-reconciler` in your configured terminal.
 
 ### Settings → Plugins
 
